@@ -16,6 +16,7 @@ import keiyoushi.utils.tryParseDateTime
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.nodes.Document
@@ -184,6 +185,9 @@ abstract class HenChan : MultiChan() {
     private fun String.getHQThumbnail(): String {
         val isExHenManga = contains("/manganew_thumbs_blur/")
         return replace(manganewThumbsRegex, "showfull_retina/manga")
+            // img4 и imgcover отдают 301 на мёртвый megaimg.imgschan.xyz: Suwayomi
+            // качает обложки клиентом расширения и ждёт таймаут вместо картинки.
+            .replace(coverRedirectRegex, "https://$COVER_HOST/")
             .replace(
                 "_".plus(URL(baseUrl).host),
                 "_hentaichan.ru",
@@ -195,6 +199,53 @@ abstract class HenChan : MultiChan() {
         val manga = super.popularMangaFromElement(element)
         manga.thumbnail_url = element.selectFirst("img")?.imageUrl()?.getHQThumbnail()
         return manga
+    }
+
+    // Автор нужен для схлопывания серий: одноимённые работы разных авторов — не части одной.
+    override fun searchMangaFromElement(element: Element): SManga {
+        val manga = super.searchMangaFromElement(element)
+        manga.author = element.select("div.manga_row3")
+            .firstOrNull { it.selectFirst("div.item")?.text()?.contains("Автор") == true }
+            ?.selectFirst(".item2")
+            ?.text()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        return manga
+    }
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val result = super.getSearchMangaList(page, query, filters)
+        return MangasPage(result.mangas.collapseSeries(), result.hasNextPage)
+    }
+
+    /**
+     * Сайт заводит части серии отдельными записями, поэтому поиск по автору отдаёт
+     * «Katakan - часть 1..9» вместо одной серии. Оставляем одну запись на серию —
+     * с минимальным номером части; название приводим к базе, как в карточке.
+     */
+    private fun List<SManga>.collapseSeries(): List<SManga> {
+        fun key(manga: SManga): String? {
+            val base = ChapterTitles.parse(manga.title).base ?: return null
+            return ChapterTitles.normalizeBase(base) + "\u0000" + (manga.author ?: "")
+        }
+
+        fun number(manga: SManga): Float = ChapterTitles.parse(manga.title).number ?: Float.MAX_VALUE
+
+        val representatives = HashMap<String, SManga>()
+        for (manga in this) {
+            val series = key(manga) ?: continue
+            val current = representatives[series]
+            if (current == null || number(manga) < number(current)) {
+                representatives[series] = manga
+            }
+        }
+
+        return mapNotNull { manga ->
+            val series = key(manga) ?: return@mapNotNull manga
+            if (representatives[series] !== manga) return@mapNotNull null
+            manga.title = ChapterTitles.parse(manga.title).base ?: manga.title
+            manga
+        }
     }
 
     // Раздел «популярное» на сайте отдаёт заглушку «Технические работы», поэтому в этом случае
@@ -267,16 +318,27 @@ abstract class HenChan : MultiChan() {
         .map { it.cleanText() }
         .filter { it.isNotEmpty() && it != "+" && it != "-" }
 
+    /**
+     * Путь записи на сайте. Поиск и читалка отдают ссылки на зеркало x17, а карточкам
+     * и главам нужен относительный путь: `baseUrl + абсолютный URL` склеил бы два хоста.
+     */
+    private fun String.sitePath(): String? {
+        val path = toHttpUrlOrNull()?.encodedPath ?: substringBefore('?').substringBefore('#')
+        return path.takeIf { it.startsWith("/") }
+    }
+
+    private fun siteUrl(url: String): String = baseUrl + (url.sitePath() ?: url)
+
     override suspend fun fetchMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val detailsPage = orNullOnBrokenPage { fetchText(baseUrl + manga.url).asJsoup(baseUrl) }
+        val detailsPage = orNullOnBrokenPage { fetchText(siteUrl(manga.url)).asJsoup(baseUrl) }
 
         val details = detailsPage?.let { mangaDetailsParse(it) } ?: mangaDetailsFallback(manga)
-        details.url = manga.url
+        details.url = manga.url.sitePath() ?: manga.url
 
         // У части тайтлов сайт отдаёт карточку с пустым src у обложки, тогда берём первую
         // миниатюру со страницы чтения — она есть всегда, когда есть страницы.
@@ -284,7 +346,7 @@ abstract class HenChan : MultiChan() {
             details.thumbnail_url = coverFromReaderPage(manga.url)
         }
 
-        val chapterList = fetchChapterList(details, detailsPage ?: Document(baseUrl))
+        val chapterList = fetchChapterList(details, detailsPage ?: Document(baseUrl), chapters)
 
         // Эталон поведения — MultiManga: у части серии в библиотеке хранится название
         // серии без «глава N», а имя главы — суффикс маркера.
@@ -294,7 +356,8 @@ abstract class HenChan : MultiChan() {
     }
 
     private suspend fun coverFromReaderPage(mangaUrl: String): String? {
-        val url = baseUrl + mangaUrl.replace("/manga/", "/online/")
+        val path = mangaUrl.sitePath() ?: mangaUrl
+        val url = baseUrl + path.replace("/manga/", "/online/")
         val body = orNullOnBrokenPage { fetchText(url) } ?: return null
         // Полноразмерная страница даёт читаемую обложку, миниатюра — только запасной вариант:
         // 100x140 в библиотеке выглядит мылом.
@@ -304,96 +367,138 @@ abstract class HenChan : MultiChan() {
         return imageUrlRegex.find(block.replace("\\/", "/"))?.value
     }
 
-    // Пока счётчик просмотров лежит, карточку собираем из страниц, которые не задевают
-    // счётчик: заголовок и обложка есть на /related/, остальное остаётся пустым.
-    private suspend fun mangaDetailsFallback(manga: SManga): SManga {
-        val related = orNullOnBrokenPage {
-            fetchText(baseUrl + manga.url.replace("/manga/", "/related/")).asJsoup(baseUrl)
-        }
-
-        val details = SManga.create()
-        details.url = manga.url
-        details.title = related?.title()
-            ?.substringAfter("похожий на ")
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: manga.title
-        details.thumbnail_url = related?.selectFirst("img#cover")?.imageUrl()?.getHQThumbnail()
-        details.genre = related?.parseTags()?.joinToString(", ")
-        return details
+    // Карточка недоступна: /related/ тоже отключён, поэтому отдаём сохранённые поля.
+    // Обложку при необходимости подставит читалка.
+    private fun mangaDetailsFallback(manga: SManga): SManga = SManga.create().apply {
+        url = manga.url
+        title = manga.title
+        thumbnail_url = manga.thumbnail_url
+        genre = manga.genre
     }
 
-    override suspend fun fetchChapterList(manga: SManga, mangaPage: Document): List<SChapter> {
+    private suspend fun fetchChapterList(
+        manga: SManga,
+        mangaPage: Document,
+        existing: List<SChapter>,
+    ): List<SChapter> {
+        // У «размытых» одиночных записей сайт помечает обложку `#`: частей у них нет.
         if (manga.thumbnail_url?.endsWith("#") == true) {
-            return listOf(manga.singleChapter(mangaPage))
+            return existing.ifEmpty { listOf(manga.singleChapter(mangaPage)) }
         }
 
-        val relatedUrl = baseUrl + manga.url.replace("/manga/", "/related/")
-        val body = orNullOnBrokenPage { fetchText(relatedUrl) } ?: return listOf(manga.singleChapter())
+        val mangaPath = manga.url.sitePath()
+        val reader = mangaPath?.let { readerParts(it) }
+        val current = reader?.firstOrNull { (chapter, _) -> chapter.url == mangaPath }
+        // У сохранённой записи в заголовке уже может быть только база серии, поэтому
+        // «свою» запись ищем в читалке: её название — самый свежий источник базы.
+        val base = current?.let { ChapterTitles.parse(it.second).base }
+            ?: ChapterTitles.parse(manga.title).base
 
-        return chapterListParse(body.asJsoup(relatedUrl), manga, mangaPage)
-    }
-
-    override fun chapterListSelector() = ".related"
-
-    private suspend fun chapterListParse(document: Document, manga: SManga, currentPage: Document?): List<SChapter> {
-        val related = relatedEntries(document).toMutableList()
-
-        var nextElement = document.selectFirst("div#pagination_related a:contains(Вперед)")
-        while (nextElement != null) {
-            val url = nextElement.attr("abs:href")
-            if (url.isEmpty()) break
-
-            val nextPage = fetchText(url).asJsoup(url)
-            related.addAll(relatedEntries(nextPage))
-
-            nextElement = nextPage.selectFirst("div#pagination_related a:contains(Вперед)")
+        // Маркера нет: запись одиночная. Если читалка недоступна, не рискуем удалить
+        // уже сохранённые главы — отдаём то, что лежит в библиотеке.
+        if (base == null) {
+            return existing.ifEmpty { listOf(manga.singleChapter(mangaPage, current?.second)) }
         }
 
-        // Вкладка «Похожая манга» — это другие работы, а не главы. Главами они являются
-        // только у сериалов, где каждая часть заведена отдельной записью с тем же названием.
-        val series = ChapterTitles.parse(manga.title).base?.let(ChapterTitles::normalizeBase)
-        val chapters = if (series == null) {
-            emptyList()
-        } else {
-            related
-                .filter { (_, fullTitle) ->
-                    ChapterTitles.parse(fullTitle).base?.let(ChapterTitles::normalizeBase) == series
-                }
-                .map { (chapter, _) -> chapter }
+        val series = ChapterTitles.normalizeBase(base)
+        val parts = reader.orEmpty().filter { (_, title) -> titleMatchesSeries(title, series) }
+        if (parts.isNotEmpty()) return assembleChapters(manga, mangaPage, current?.second, parts)
+
+        // Читалка не отдала список: у существующей записи сохраняем главы (Suwayomi удаляет
+        // всё, чего нет в ответе), у новой — пробуем поиск по базе названия.
+        if (existing.isNotEmpty()) return existing
+        val found = searchParts(base).filter { (_, title) -> titleMatchesSeries(title, series) }
+        if (found.isEmpty()) return listOf(manga.singleChapter(mangaPage, current?.second))
+        return assembleChapters(manga, mangaPage, current?.second, found)
+    }
+
+    private fun titleMatchesSeries(fullTitle: String, series: String): Boolean = ChapterTitles.parse(fullTitle).base?.let(ChapterTitles::normalizeBase) == series
+
+    private fun assembleChapters(
+        manga: SManga,
+        mangaPage: Document,
+        currentTitle: String?,
+        parts: List<Pair<SChapter, String>>,
+    ): List<SChapter> = (listOf(manga.singleChapter(mangaPage, currentTitle ?: manga.title)) + parts.map { it.first })
+        .distinctBy { chapterId(it.url) }
+        .sortedBy { it.chapter_number }
+
+    // Вкладка «Все части» (/related/) на сайте отключена и отдаёт заглушку. Тот же список
+    // рендерит читалка в select#related: один запрос и полный перечень частей серии.
+    private suspend fun readerParts(mangaPath: String): List<Pair<SChapter, String>>? {
+        if (!mangaPathRegex.containsMatchIn(mangaPath)) return null
+        val url = baseUrl + mangaPath.replace("/manga/", "/online/")
+        val document = try {
+            fetchText(url).asJsoup(url)
+        } catch (e: IOException) {
+            return null
         }
 
-        return (chapters + manga.singleChapter(currentPage))
-            .distinctBy { it.url }
-            .sortedBy { it.chapter_number }
+        val options = document.select("select#related option")
+        if (options.isEmpty()) return null
+        return options.mapNotNull { option ->
+            val value = option.attr("value").substringBefore('?').trim()
+            val title = option.text().trim()
+            if (title.isEmpty()) return@mapNotNull null
+            val path = when {
+                value.toHttpUrlOrNull() != null || value.startsWith("/") -> value.sitePath()
+                else -> "/manga/$value".sitePath()
+            }
+            if (path == null || !mangaPathRegex.matches(path)) return@mapNotNull null
+
+            val chapter = SChapter.create()
+            chapter.url = path
+            val parts = ChapterTitles.parse(title)
+            chapter.name = parts.label ?: title
+            chapter.chapter_number = parts.number ?: -1F
+            chapter to title
+        }
     }
 
-    // Полное название нужно для сравнения серий, а в имя главы кладём короткий суффикс.
-    private fun relatedEntries(document: Document): List<Pair<SChapter, String>> = document.select(chapterListSelector()).map { element ->
-        val fullTitle = element.selectFirst("h2 a")?.attr("title").orEmpty()
-        chapterFromElement(element) to fullTitle
+    // Запасной путь: поиск DLE по базе названия ищет части серии, пока читалка недоступна.
+    // Индекс поиска может отставать, а выдача ограничена 200 результатами — для новой
+    // записи это лучше одной главы, для существующей главы не трогаем.
+    private suspend fun searchParts(base: String): List<Pair<SChapter, String>> {
+        val parts = mutableListOf<Pair<SChapter, String>>()
+        for (page in 1..CHAPTER_SEARCH_MAX_PAGES) {
+            val document = searchDocument(page, base) ?: break
+            document.select(searchMangaSelector()).forEach { element ->
+                val title = element.attr("title").ifBlank {
+                    element.selectFirst("h2 a")?.text().orEmpty()
+                }.trim()
+                val path = element.selectFirst("h2 a")?.attr("abs:href")?.sitePath()
+                if (title.isEmpty() || path == null || !mangaPathRegex.matches(path)) return@forEach
+
+                val chapter = SChapter.create()
+                chapter.url = path
+                val partsOfTitle = ChapterTitles.parse(title)
+                chapter.name = partsOfTitle.label ?: title
+                chapter.chapter_number = partsOfTitle.number ?: -1F
+                parts += chapter to title
+            }
+            if (document.selectFirst(SEARCH_NEXT) == null) break
+        }
+        return parts
     }
 
-    private fun SManga.singleChapter(page: Document? = null): SChapter {
+    private suspend fun searchDocument(page: Int, base: String): Document? = try {
+        val url = searchMangaUrl(page, base, FilterList())
+        fetchText(url).asJsoup(url)
+    } catch (e: IOException) {
+        null
+    }
+
+    private fun SManga.singleChapter(page: Document? = null, title: String? = null): SChapter {
         val chapter = SChapter.create()
-        chapter.setUrlWithoutDomain(url)
-        val parts = ChapterTitles.parse(title)
+        chapter.url = url.sitePath() ?: url
+        val parts = ChapterTitles.parse(title ?: this.title)
         chapter.name = parts.label ?: "Chapter"
         chapter.chapter_number = parts.number ?: 1F
         chapter.date_upload = page?.let { chapterDate(it) } ?: 0L
         return chapter
     }
 
-    override fun chapterFromElement(element: Element): SChapter {
-        val chapter = SChapter.create()
-        val aElement = element.selectFirst("h2 a")
-        chapter.setUrlWithoutDomain(aElement?.attr("abs:href") ?: "")
-        val fullTitle = aElement?.attr("title") ?: ""
-        val parts = ChapterTitles.parse(fullTitle)
-        chapter.name = parts.label ?: fullTitle
-        chapter.chapter_number = parts.number ?: -1F
-        return chapter
-    }
+    private fun chapterId(url: String): String = mangaPathRegex.find(url)?.groupValues?.get(1) ?: url
 
     private fun chapterDate(document: Document): Long = document.selectFirst("time[datetime]")
         ?.attr("datetime")
@@ -402,10 +507,11 @@ abstract class HenChan : MultiChan() {
         ?: 0L
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val url = if (chapter.url.contains("/manga/")) {
-            baseUrl + chapter.url.replace("/manga/", "/online/")
+        val path = chapter.url.sitePath() ?: chapter.url
+        val url = baseUrl + if (path.contains("/manga/")) {
+            path.replace("/manga/", "/online/")
         } else {
-            baseUrl + chapter.url
+            path
         }
         return pageListParse(fetchText(url))
     }
@@ -434,9 +540,14 @@ abstract class HenChan : MultiChan() {
         private const val DENIED_PAGE_MAX_LENGTH = 200
 
         private const val IMAGE_HOST_SUFFIX = "imgschan.xyz"
+        private const val COVER_HOST = "img.imgschan.xyz"
+        private const val SEARCH_NEXT = "a#nextlink"
+        private const val CHAPTER_SEARCH_MAX_PAGES = 5
 
         private val DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
         private val manganewThumbsRegex = "(?<=/)manganew_thumbs\\w*?(?=/)".toRegex(RegexOption.IGNORE_CASE)
+        private val mangaPathRegex = """/manga/(\d+)-[^/]+\.html""".toRegex()
+        private val coverRedirectRegex = """^https?://(?:img4|imgcover)\.imgschan\.xyz/(?=showfull_retina/)""".toRegex()
         private val fullimgRegex = """["']?fullimg["']?\s*[:=]\s*\[([^]]*)]""".toRegex()
         private val thumbsRegex = """["']?thumbs["']?\s*[:=]\s*\[([^]]*)]""".toRegex()
         private val urlRegex = """https?://[^'"\s\\]+""".toRegex()

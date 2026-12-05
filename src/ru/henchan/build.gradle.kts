@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "HenChan"
-    versionCode = 108
+    versionCode = 109
     contentWarning = ContentWarning.NSFW
     libVersion = "1.6"
     theme = "multichan"
