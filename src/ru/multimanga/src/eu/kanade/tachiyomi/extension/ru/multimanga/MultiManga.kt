@@ -88,7 +88,7 @@ abstract class MultiManga : KeiSource() {
         if (query.isNotEmpty()) {
             val document = fetchDocument(searchUrl(page, query))
             return MangasPage(
-                document.select(CARD_SELECTOR).map { mangaFromElement(it) },
+                document.select(CARD_SELECTOR).map { mangaFromElement(it) }.collapseSeries(),
                 document.selectFirst(SEARCH_NEXT) != null,
             )
         }
@@ -102,9 +102,34 @@ abstract class MultiManga : KeiSource() {
 
         val document = fetchDocument(tagsUrl(page, tags))
         return MangasPage(
-            document.select(CARD_SELECTOR).map { mangaFromElement(it) },
+            document.select(CARD_SELECTOR).map { mangaFromElement(it) }.collapseSeries(),
             document.selectFirst(NEXT_PAGE) != null,
         )
+    }
+
+    /**
+     * Сайт отдаёт каждую часть серии отдельной карточкой: «Shota Sextet - глава 1..6»
+     * или 11 записей «Taimanin Asagi Gaiden». В библиотеке части всё равно схлопываются
+     * в одну запись с главами, поэтому в поиске оставляем одного представителя — часть
+     * с минимальным номером. Автора карточка не отдаёт, поэтому ключ — только база.
+     */
+    private fun List<SManga>.collapseSeries(): List<SManga> {
+        fun series(manga: SManga): String? = ChapterTitles.parse(manga.title).base?.let(ChapterTitles::normalizeBase)
+        fun number(manga: SManga): Float = ChapterTitles.parse(manga.title).number ?: Float.MAX_VALUE
+
+        val representatives = HashMap<String, SManga>()
+        for (manga in this) {
+            val key = series(manga) ?: continue
+            val current = representatives[key]
+            if (current == null || number(manga) < number(current)) representatives[key] = manga
+        }
+
+        return mapNotNull { manga ->
+            val key = series(manga) ?: return@mapNotNull manga
+            if (representatives[key] !== manga) return@mapNotNull null
+            manga.title = ChapterTitles.parse(manga.title).base ?: manga.title
+            manga
+        }
     }
 
     override suspend fun fetchMangaUpdate(
@@ -129,6 +154,9 @@ abstract class MultiManga : KeiSource() {
         val originalTitle = details.title
         val parts = ChapterTitles.parse(originalTitle)
         val chapterList = if (parts.base == null || parts.number == null) {
+            // Маркер бывает только в переводе в скобках: «Title (… 1 глава)». Такой
+            // хвост тоже чистим, иначе запись навсегда остаётся с длинным названием.
+            details.title = ChapterTitles.baseOutsideParentheses(originalTitle) ?: originalTitle
             listOf(singleChapter(manga.url, originalTitle, date))
         } else {
             // В библиотеку сохраняем название серии без «глава N»: у каждой части иначе

@@ -349,8 +349,10 @@ abstract class HenChan : MultiChan() {
         val chapterList = fetchChapterList(details, detailsPage ?: Document(baseUrl), chapters)
 
         // Эталон поведения — MultiManga: у части серии в библиотеке хранится название
-        // серии без «глава N», а имя главы — суффикс маркера.
-        ChapterTitles.parse(details.title).base?.let { details.title = it }
+        // серии без «глава N», а имя главы — суффикс маркера. Маркер бывает только
+        // в переводе в скобках — тогда чистим и скобочный хвост.
+        val parsedTitle = ChapterTitles.parse(details.title)
+        details.title = parsedTitle.base ?: ChapterTitles.baseOutsideParentheses(details.title) ?: details.title
 
         return SMangaUpdate(details, chapterList)
     }
