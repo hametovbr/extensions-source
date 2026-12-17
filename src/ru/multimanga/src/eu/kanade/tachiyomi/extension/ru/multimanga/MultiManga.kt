@@ -313,7 +313,9 @@ abstract class MultiManga : KeiSource() {
         val found = searchSeriesChapters(base).filter { it.url != current.url }
         return (listOf(current) + found)
             .distinctBy { it.url }
-            .sortedBy { it.chapter_number }
+            // Suwayomi назначает sourceOrder с конца списка: последняя глава получает 1
+            // и показывается первой. Тот же порядок, что и у остальных источников, — от новой к старой.
+            .sortedByDescending { it.chapter_number }
     }
 
     private suspend fun searchSeriesChapters(base: String): List<SChapter> {

@@ -423,7 +423,9 @@ abstract class HenChan : MultiChan() {
         parts: List<Pair<SChapter, String>>,
     ): List<SChapter> = (listOf(manga.singleChapter(mangaPage, currentTitle ?: manga.title)) + parts.map { it.first })
         .distinctBy { chapterId(it.url) }
-        .sortedBy { it.chapter_number }
+        // Suwayomi назначает sourceOrder с конца списка: последняя глава получает 1
+        // и показывается первой. Тот же порядок, что и у остальных источников, — от новой к старой.
+        .sortedByDescending { it.chapter_number }
 
     // Вкладка «Все части» (/related/) на сайте отключена и отдаёт заглушку. Тот же список
     // рендерит читалка в select#related: один запрос и полный перечень частей серии.
